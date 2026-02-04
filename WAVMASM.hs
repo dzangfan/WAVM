@@ -309,4 +309,4 @@ main = do
   assemblyWAVM "example-1-sum.wavm" exSum
   assemblyWAVM "example-2-tarai.wavm" exTarai
   assemblyWAVM "example-3-fib.wavm" exFib
-  assemblyWAVM "example-4-fib.wavm" exEven
+  assemblyWAVM "example-4-even.wavm" exEven
