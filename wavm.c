@@ -39,9 +39,10 @@ typedef uint64_t WAVM_value_t;
 #define QNAN        ((uint64_t)0x7ffc000000000000)
 #define TAG_MASK    ((uint64_t)0xffff000000000000)
 #define PTR_MASK    ((uint64_t)0x0000ffffffffffff)
-#define TAG_OBJ     ((uint64_t)0x7ffc000000000000)
-#define TAG_INT     ((uint64_t)0x7ffd000000000000)
-#define TAG_MISC    ((uint64_t)0x7ffe000000000000)
+#define TAG_OBJ     ((uint64_t)0x7ffc000000000000) /* 0/00 */
+#define TAG_INT     ((uint64_t)0x7ffd000000000000) /* 0/01 */
+#define TAG_MISC    ((uint64_t)0x7ffe000000000000) /* 0/10 */
+#define TAG_META    ((uint64_t)0x7fff000000000000) /* 0/11 */
 #define TAG_EPSILON 1
 #define TAG_FALSE   2
 #define TAG_TRUE    3
@@ -54,20 +55,22 @@ _Static_assert(sizeof(void*) == sizeof(uint64_t), "WAVM requires a 64-bit archit
 #define is_bool(v) (((v) | 1) == VAL_TRUE)
 #define is_int(v) (((v) & TAG_MASK) == TAG_INT)
 #define is_obj(v) (((v) & TAG_MASK) == TAG_OBJ)
+#define is_meta(v) (((v) & TAG_MASK) == TAG_META)
 
 #define mk_epsilon VAL_EPSILON
 #define mk_bool(b) ((b) ? VAL_TRUE : VAL_FALSE)
 #define mk_int(v)  (TAG_INT | (uint32_t)(v))
 #define mk_obj(p)  (TAG_OBJ | ((uint64_t)(uintptr_t)(p) & PTR_MASK))
+#define mk_meta(v) (TAG_META | (uint64_t)(v))
 
 #define as_bool(v) ((v) == VAL_TRUE)
 #define as_int(v)  ((int)(v))
 #define as_obj(v)  ((void*)(uintptr_t)(((v) & 0x0000ffffffffffff)))
+#define as_meta(v) ((v) & 0x0000ffffffffffff)
 
 typedef enum {
   WAVM_OBJ_CLOSURE,
   WAVM_OBJ_ENVIRONMENT,
-  WAVM_OBJ_RETURN_FRAME,
 } WAVM_object_kind_t;
 
 typedef struct WAVM_object {
@@ -86,12 +89,6 @@ typedef struct WAVM_object_clos {
   WAVM_op_code_t* addr;
   WAVM_object_env_t env;
 } WAVM_object_clos_t;
-
-typedef struct WAVM_frame {
-  WAVM_op_code_t* addr;
-  WAVM_object_env_t env;
-  size_t cache_size;
-} WAVM_object_frame_t;
 
 /* ┌────────────────┐ */
 /* │ Runtime System │ */
@@ -119,11 +116,7 @@ void WAVM_mark_value(WAVM_value_t value) {
   case WAVM_OBJ_CLOSURE:
     mark_value_guard();
     header = (WAVM_object_t*)((WAVM_object_clos_t*)(header + 1))->env - 1;
-    goto mark_environment;
-  case WAVM_OBJ_RETURN_FRAME:
-    mark_value_guard();
-    header = (WAVM_object_t*)((WAVM_object_frame_t*)(header + 1))->env - 1;
-  case WAVM_OBJ_ENVIRONMENT: mark_environment:
+  case WAVM_OBJ_ENVIRONMENT:
     mark_value_guard();
     WAVM_object_env_t env = (WAVM_object_env_t)(header + 1);
     WAVM_value_t* penv = *(WAVM_value_t**)env;
@@ -166,9 +159,6 @@ void WAVM_run_GC(WAVM_value_t accu, WAVM_value_t* asp, WAVM_value_t* rsp,
 	gc_allocated_bytes -= sizeof(WAVM_value_t) * (end - start + 1);
 	break;
       }
-    case WAVM_OBJ_RETURN_FRAME:
-      gc_allocated_bytes -= sizeof(WAVM_object_frame_t);
-      break;
     }
     free(obj);
   }
@@ -205,16 +195,6 @@ WAVM_object_env_t WAVM_make_environment(size_t sz) {
     WAVM_alloc((sz + 1) * sizeof(WAVM_value_t), WAVM_OBJ_ENVIRONMENT);
   *(WAVM_value_t**)env = env + sz + 1;
   return env;
-}
-
-WAVM_object_frame_t* WAVM_make_frame(WAVM_op_code_t* addr, WAVM_object_env_t env,
-				     size_t cache_size) {
-  WAVM_object_frame_t* frame =
-    WAVM_alloc(sizeof(WAVM_object_frame_t), WAVM_OBJ_RETURN_FRAME);
-  frame->addr = addr;
-  frame->env  = env;
-  frame->cache_size = cache_size;
-  return frame;
 }
 
 /* ┌─────────────┐ */
@@ -259,7 +239,7 @@ WAVM_value_t run(void* prog) {
   WAVM_value_t accu     = 0;
   WAVM_value_t* asp     = astack;
   WAVM_value_t* rsp     = rstack;
-  size_t cache_size     = 0;
+  uint32_t cache_size     = 0;
 #define nullenv() WAVM_make_environment(0)
   WAVM_object_env_t env = nullenv();
 
@@ -305,6 +285,22 @@ WAVM_value_t run(void* prog) {
   do {									\
     if (rsp + (sz) >= rstack_end)					\
       error("WAVM Return-Stack Overflow (%d)", (rsp - rstack) + (sz));	\
+  } while (0)
+
+#define Push_return_frame()				\
+  do {							\
+    rsp[0] = mk_meta(pc);				\
+    rsp[1] = mk_meta(env);				\
+    rsp[2] = mk_meta(cache_size);			\
+    rsp += 3;						\
+  } while (0)
+
+#define Pop_return_frame()					\
+  do {								\
+    rsp -= 3;							\
+    pc = (void*)as_meta(rsp[0]);				\
+    env = (void*)as_meta(rsp[1]);				\
+    cache_size = as_meta(rsp[2]);				\
   } while (0)
 
   Dispatch();
@@ -392,10 +388,10 @@ WAVM_value_t run(void* prog) {
   
  OP_WAVM_APP:
   {
-    Check_rstack(2);
+    Check_rstack(4);
     Try_GC();
     WAVM_object_clos_t* fun = as_obj(accu);
-    *(rsp++) = mk_obj(WAVM_make_frame(pc, env, cache_size));
+    Push_return_frame();
     *(rsp++) = *--asp;
     cache_size = 1;
     env = fun->env;
@@ -430,10 +426,7 @@ WAVM_value_t run(void* prog) {
       Try_GC();
       Heapify();
       accu = WAVM_make_clos(pc, env);
-      WAVM_object_frame_t* frame = as_obj(*--rsp);
-      pc = frame->addr;
-      env = frame->env;
-      cache_size = frame->cache_size;
+      Pop_return_frame();
     }
     Dispatch();
   }
@@ -448,10 +441,8 @@ WAVM_value_t run(void* prog) {
       env = fun->env;
       pc = fun->addr;
     } else {
-      WAVM_object_frame_t* frame = as_obj(*(rsp = rsp - cache_size - 1));
-      env = frame->env;
-      cache_size = frame->cache_size;
-      pc = frame->addr;
+      rsp -= cache_size;
+      Pop_return_frame();
     }
     Dispatch();
   }
