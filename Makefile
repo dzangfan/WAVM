@@ -5,7 +5,8 @@ build: wavm.c
 	clang -o wavm -O3 $<
 
 example: WAVMASM.hs
-	runghc $^
+	mkdir -p example
+	cd example; runghc ../$^
 
 clean:
-	rm -f wavm example-*.wavm
+	rm -f wavm 
